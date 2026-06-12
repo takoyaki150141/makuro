@@ -20,7 +20,7 @@ impl Recorder {
         Self {
             is_recording: Arc::new(AtomicBool::new(false)),
             last_time: Instant::now(),
-            macro_data: MacroData::new("New Macro".to_string()),
+            macro_data: MacroData::new("新規マクロ".to_string()),
             last_mouse_pos: (0, 0),
             pressed_keys: HashSet::new(),
         }
@@ -32,13 +32,13 @@ impl Recorder {
         self.macro_data = MacroData::new(self.macro_data.name.clone());
         self.last_mouse_pos = self.get_mouse_position();
         self.pressed_keys.clear();
-        println!("Recording started...");
+        println!("録画を開始しました");
     }
     
     pub fn stop_recording(&mut self) {
         self.is_recording.store(false, Ordering::SeqCst);
         self.macro_data.calculate_duration();
-        println!("Recording stopped. Action count: {}", self.macro_data.actions.len());
+        println!("録画を停止しました。アクション数: {}", self.macro_data.actions.len());
     }
     
     pub fn is_recording(&self) -> bool {

@@ -6,17 +6,26 @@ use macro_data::{InputAction, MacroData};
 use recorder::Recorder;
 use player::Player;
 use eframe::egui;
+use eframe::egui::{FontData, FontDefinitions, FontFamily};
 use std::fs;
 use directories::ProjectDirs;
 use std::thread;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 struct MacroApp {
     recorder: Recorder,
     player: Player,
     macros: Vec<MacroData>,
     selected_macro: Option<usize>,
+    macro_name: String,
     editor_text: String,
     repeat_count: u32,
+    start_recording_requested: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
     status_message: String,
 }
 
@@ -27,14 +36,80 @@ impl MacroApp {
             player: Player::new(),
             macros: Vec::new(),
             selected_macro: None,
+            macro_name: "新規マクロ".to_string(),
             editor_text: String::new(),
             repeat_count: 1,
-            status_message: "Ready".to_string(),
+            start_recording_requested: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            status_message: "準備完了".to_string(),
         };
 
         app.load_macros();
+        Self::spawn_global_hotkey_listener(
+            app.start_recording_requested.clone(),
+            app.stop_requested.clone(),
+        );
 
         app
+    }
+
+    fn install_fonts(ctx: &egui::Context) {
+        let mut fonts = FontDefinitions::default();
+        fonts.font_data.insert(
+            "meiryo".to_owned(),
+            FontData::from_static(include_bytes!(r"C:\Windows\Fonts\meiryo.ttc")),
+        );
+
+        if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+            family.insert(0, "meiryo".to_owned());
+        }
+        if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+            family.insert(0, "meiryo".to_owned());
+        }
+
+        ctx.set_fonts(fonts);
+    }
+
+    fn spawn_global_hotkey_listener(start_requested: Arc<AtomicBool>, stop_requested: Arc<AtomicBool>) {
+        thread::spawn(move || unsafe {
+            let start_id = 1;
+            let stop_id = 2;
+            let start_registered = RegisterHotKey(
+                None,
+                start_id,
+                HOT_KEY_MODIFIERS((MOD_ALT | MOD_NOREPEAT).0),
+                VK_X.0 as u32,
+            );
+            let stop_registered = RegisterHotKey(
+                None,
+                stop_id,
+                HOT_KEY_MODIFIERS((MOD_ALT | MOD_NOREPEAT).0),
+                VK_Z.0 as u32,
+            );
+            if start_registered.is_err() || stop_registered.is_err() {
+                let _ = UnregisterHotKey(None, start_id);
+                let _ = UnregisterHotKey(None, stop_id);
+                return;
+            }
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).into() {
+                if msg.message == WM_HOTKEY {
+                    match msg.wParam.0 as i32 {
+                        x if x == start_id => {
+                            start_requested.store(true, Ordering::SeqCst);
+                        }
+                        x if x == stop_id => {
+                            stop_requested.store(true, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let _ = UnregisterHotKey(None, start_id);
+            let _ = UnregisterHotKey(None, stop_id);
+        });
     }
 
     fn actions_to_text(actions: &[InputAction]) -> String {
@@ -143,10 +218,14 @@ impl MacroApp {
     fn load_editor_from_selection(&mut self) {
         if let Some(index) = self.selected_macro {
             if let Some(macro_data) = self.macros.get(index) {
+                self.macro_name = macro_data.name.clone();
                 self.editor_text = Self::actions_to_text(&macro_data.actions);
             }
         } else {
             self.editor_text.clear();
+            if self.macro_name.trim().is_empty() {
+                self.macro_name = "New Macro".to_string();
+            }
         }
     }
 
@@ -155,16 +234,36 @@ impl MacroApp {
         self.load_editor_from_selection();
     }
 
-    fn save_macro(&mut self, macro_data: MacroData) {
+    fn new_macro(&mut self) {
+        self.selected_macro = None;
+        self.macro_name = "New Macro".to_string();
+        self.editor_text.clear();
+        self.status_message = "新規マクロを作成しました".to_string();
+    }
+
+    fn macro_file_path(proj_dirs: &ProjectDirs, macro_name: &str, ext: &str) -> PathBuf {
+        let safe_name = macro_name.replace(|c: char| !c.is_alphanumeric() && c != '_', "_");
+        proj_dirs.data_dir().join(format!("{}.{}", safe_name, ext))
+    }
+
+    fn save_macro(&mut self, macro_data: MacroData, previous_name: Option<String>) {
         if let Some(proj_dirs) = ProjectDirs::from("com", "macro_recorder", "MacroRecorder") {
             let data_dir = proj_dirs.data_dir();
             let _ = fs::create_dir_all(data_dir);
 
-            let safe_name = macro_data.name.replace(|c: char| !c.is_alphanumeric() && c != '_', "_");
-            let file_path = data_dir.join(format!("{}.json", safe_name));
+            if let Some(old_name) = previous_name {
+                if old_name != macro_data.name {
+                    let old_mkr = Self::macro_file_path(&proj_dirs, &old_name, "mkr");
+                    let old_json = Self::macro_file_path(&proj_dirs, &old_name, "json");
+                    let _ = fs::remove_file(old_mkr);
+                    let _ = fs::remove_file(old_json);
+                }
+            }
+
+            let file_path = Self::macro_file_path(&proj_dirs, &macro_data.name, "mkr");
             if let Ok(json) = serde_json::to_string_pretty(&macro_data) {
                 let _ = fs::write(file_path, json);
-                self.status_message = format!("Saved macro '{}'", macro_data.name);
+                self.status_message = format!("マクロ '{}' を .mkr で保存しました", macro_data.name);
                 self.load_macros();
             }
         }
@@ -179,7 +278,8 @@ impl MacroApp {
                 if let Ok(entries) = fs::read_dir(data_dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
-                        if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                        let ext = path.extension().and_then(|s| s.to_str());
+                        if ext == Some("mkr") || ext == Some("json") {
                             if let Ok(json) = fs::read_to_string(&path) {
                                 if let Ok(macro_data) = serde_json::from_str::<MacroData>(&json) {
                                     self.macros.push(macro_data);
@@ -198,31 +298,51 @@ impl MacroApp {
         if let Some(macro_data) = self.macros.get(index) {
             if let Some(proj_dirs) = ProjectDirs::from("com", "macro_recorder", "MacroRecorder") {
                 let safe_name = macro_data.name.replace(|c: char| !c.is_alphanumeric() && c != '_', "_");
-                let file_path = proj_dirs.data_dir().join(format!("{}.json", safe_name));
-                let _ = fs::remove_file(file_path);
-                self.status_message = format!("Deleted macro '{}'", macro_data.name);
+                let _ = fs::remove_file(proj_dirs.data_dir().join(format!("{}.mkr", safe_name)));
+                let _ = fs::remove_file(proj_dirs.data_dir().join(format!("{}.json", safe_name)));
+                self.status_message = format!("マクロ '{}' を削除しました", macro_data.name);
                 self.load_macros();
                 self.selected_macro = None;
                 self.editor_text.clear();
+                self.macro_name = "新規マクロ".to_string();
             }
         }
     }
 
     fn save_selected_macro(&mut self) {
+        let macro_name = self.macro_name.trim().to_string();
+        let macro_name = if macro_name.is_empty() {
+            "新規マクロ".to_string()
+        } else {
+            macro_name
+        };
+
+        match Self::parse_actions(&self.editor_text) {
+            Ok(actions) => {
+                let previous_name = self.selected_macro.and_then(|index| self.macros.get(index).map(|m| m.name.clone()));
+                let mut macro_data = if let Some(index) = self.selected_macro {
+                    self.macros.get(index).cloned().unwrap_or_else(|| MacroData::new(macro_name.clone()))
+                } else {
+                    MacroData::new(macro_name.clone())
+                };
+
+                macro_data.name = macro_name.clone();
+                macro_data.actions = actions;
+                macro_data.calculate_duration();
+                self.save_macro(macro_data, previous_name);
+            }
+            Err(err) => {
+                self.status_message = err;
+            }
+        }
+    }
+
+    fn reload_selected_macro(&mut self) {
         if let Some(index) = self.selected_macro {
-            match Self::parse_actions(&self.editor_text) {
-                Ok(actions) => {
-                    if let Some(macro_data) = self.macros.get_mut(index) {
-                        macro_data.actions = actions;
-                        macro_data.calculate_duration();
-                    }
-                    if let Some(macro_data) = self.macros.get(index).cloned() {
-                        self.save_macro(macro_data);
-                    }
-                }
-                Err(err) => {
-                    self.status_message = err;
-                }
+            if let Some(macro_data) = self.macros.get(index) {
+                self.macro_name = macro_data.name.clone();
+                self.editor_text = Self::actions_to_text(&macro_data.actions);
+                self.status_message = format!("マクロ '{}' を開きました", macro_data.name);
             }
         }
     }
@@ -235,7 +355,7 @@ impl MacroApp {
                     macro_to_play.actions = actions;
                     macro_to_play.calculate_duration();
                 }
-                self.status_message = format!("Playing: {}", macro_to_play.name);
+                self.status_message = format!("再生中: {}", macro_to_play.name);
                 self.player.clear_stop();
                 let repeat_count = self.repeat_count;
                 let mut player = self.player.clone();
@@ -246,9 +366,8 @@ impl MacroApp {
         }
     }
 
-    fn emergency_stop(&mut self) {
-        self.player.stop();
-        self.status_message = "Playback stopped".to_string();
+    fn request_stop_all(&mut self) {
+        self.player.request_stop();
     }
 
     fn toggle_recording(&mut self) {
@@ -256,12 +375,12 @@ impl MacroApp {
             self.recorder.stop_recording();
             let macro_data = self.recorder.get_macro();
             if !macro_data.actions.is_empty() {
-                self.save_macro(macro_data);
+                self.save_macro(macro_data, None);
             }
-            self.status_message = "Recording stopped".to_string();
+            self.status_message = "録画を停止しました".to_string();
         } else {
             self.recorder.start_recording();
-            self.status_message = "Recording... (press F1 to stop)".to_string();
+            self.status_message = "録画中... (F1 で停止)".to_string();
         }
     }
 }
@@ -270,84 +389,89 @@ impl eframe::App for MacroApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::bottom("shortcuts_footer").show(ctx, |ui| {
             ui.separator();
-            ui.label("Shortcuts: F1 = start/stop recording, F2 = play");
+            ui.label("ショートカット: F1 = 録画開始/停止, F2 = 再生, Alt+X = 録画開始, Alt+Z = 停止");
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            if self.recorder.is_recording() {
-                self.recorder.update();
+            if self.start_recording_requested.swap(false, Ordering::SeqCst) && !self.recorder.is_recording() {
+                self.toggle_recording();
             }
 
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::F3)) {
-                self.emergency_stop();
+            if self.stop_requested.swap(false, Ordering::SeqCst) {
+                if self.recorder.is_recording() {
+                    self.toggle_recording();
+                    self.request_stop_all();
+                    self.status_message = "録画を停止しました".to_string();
+                } else {
+                    self.request_stop_all();
+                    self.status_message = "再生を停止しました".to_string();
+                }
             }
+
+                    if self.recorder.is_recording() {
+                        self.recorder.update();
+                    }
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    ui.heading("Macro Recorder and Player (Windows)");
+                    ui.heading("マクロ録画・再生アプリ (Windows)");
                     ui.separator();
 
                     ui.horizontal(|ui| {
                         if self.recorder.is_recording() {
-                            if ui.button("Stop Recording (F1)").clicked() {
+                            if ui.button("録画停止 (F1)").clicked() {
                                 self.toggle_recording();
                             }
                         } else {
-                            if ui.button("Start Recording (F1)").clicked() {
+                            if ui.button("録画開始 (F1)").clicked() {
                                 self.toggle_recording();
                             }
                         }
 
                         ui.add_space(10.0);
 
-                        ui.label("Repeat:");
+                        ui.label("繰り返し回数:");
                         ui.add(
                             egui::DragValue::new(&mut self.repeat_count)
                                 .clamp_range(0..=9999)
                                 .speed(1),
                         );
-                        ui.label("0 = infinite");
+                        ui.label("0 = 無限");
 
                         ui.add_space(10.0);
 
                         if self.selected_macro.is_some() {
-                            if ui.button("Play (F2)").clicked() {
+                            if ui.button("再生 (F2)").clicked() {
                                 self.play_selected_macro();
                             }
                         }
 
                         ui.add_space(10.0);
 
-                        if ui.add(egui::Button::new("Emergency Stop (Esc / F3)").fill(egui::Color32::from_rgb(180, 40, 40))).clicked() {
-                            self.emergency_stop();
-                        }
-
-                        ui.add_space(10.0);
-
                         if self.recorder.is_recording() {
-                            ui.colored_label(egui::Color32::RED, "Recording");
+                            ui.colored_label(egui::Color32::RED, "録画中");
                         } else if self.selected_macro.is_some() {
-                            ui.colored_label(egui::Color32::GREEN, "Selected");
+                            ui.colored_label(egui::Color32::GREEN, "選択中");
                         } else {
-                            ui.label("Idle");
+                            ui.label("待機中");
                         }
                     });
 
                     ui.add_space(10.0);
-                    ui.label(format!("Status: {}", self.status_message));
+                    ui.label(format!("状態: {}", self.status_message));
                     ui.separator();
 
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width(250.0);
-                            ui.heading("Macros");
+                            ui.heading("マクロ一覧");
                             ui.add_space(5.0);
 
                             let mut clicked_macro: Option<usize> = None;
                             egui::ScrollArea::vertical().show(ui, |ui| {
                                 for (i, macro_data) in self.macros.iter().enumerate() {
-                                    let label = format!("{} ({} actions)",
+                                    let label = format!("{} ({}件)",
                                         macro_data.name,
                                         macro_data.actions.len()
                                     );
@@ -364,8 +488,14 @@ impl eframe::App for MacroApp {
 
                             ui.add_space(10.0);
 
+                            if ui.button("新規マクロ").clicked() {
+                                self.new_macro();
+                            }
+
+                            ui.add_space(6.0);
+
                             if !self.macros.is_empty() && self.selected_macro.is_some() {
-                                if ui.button("Delete").clicked() {
+                                if ui.button("削除").clicked() {
                                     if let Some(index) = self.selected_macro {
                                         self.delete_macro(index);
                                     }
@@ -377,51 +507,55 @@ impl eframe::App for MacroApp {
                         ui.separator();
 
                         ui.vertical(|ui| {
-                            ui.heading("Details");
+                            ui.heading("編集");
                             ui.add_space(5.0);
 
+                            ui.horizontal(|ui| {
+                                ui.label("名前:");
+                                ui.text_edit_singleline(&mut self.macro_name);
+                            });
+                            ui.add_space(4.0);
+                            ui.label("下のテキストを編集してください:");
+                            ui.label("MOVE x y | KEYDOWN n | KEYUP n | MOUSEDOWN left/right/middle | MOUSEUP ... | WAIT ms | WHEEL dx dy");
+                            ui.add_space(6.0);
+
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_min_height(320.0);
+                                ui.set_max_height(320.0);
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false; 2])
+                                    .show(ui, |ui| {
+                                        ui.add_sized(
+                                            [ui.available_width(), 320.0],
+                                            egui::TextEdit::multiline(&mut self.editor_text)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_rows(18)
+                                                .lock_focus(true)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                    });
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.button(".mkr で保存").clicked() {
+                                    self.save_selected_macro();
+                                    self.load_editor_from_selection();
+                                }
+                                if ui.button("選択中を開く").clicked() {
+                                    self.reload_selected_macro();
+                                }
+                            });
+                            ui.add_space(4.0);
                             if let Some(index) = self.selected_macro {
                                 if let Some(macro_data) = self.macros.get(index) {
-                                    ui.label(format!("Name: {}", macro_data.name));
-                                    ui.label(format!("Created: {}", macro_data.created_at));
-                                    ui.label(format!("Duration: {}ms", macro_data.duration_ms));
-                                    ui.label(format!("Actions: {}", macro_data.actions.len()));
-                                    ui.add_space(6.0);
-                                    ui.label("Edit the action script below:");
-                                    ui.label("MOVE x y | KEYDOWN n | KEYUP n | MOUSEDOWN left/right/middle | MOUSEUP ... | WAIT ms | WHEEL dx dy");
-                                    ui.add_space(6.0);
-
-                                    ui.add_sized(
-                                        [ui.available_width(), 320.0],
-                                        egui::TextEdit::multiline(&mut self.editor_text)
-                                            .font(egui::TextStyle::Monospace)
-                                            .desired_rows(18)
-                                            .lock_focus(true),
-                                    );
-
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Save edits").clicked() {
-                                            self.save_selected_macro();
-                                            self.load_editor_from_selection();
-                                            self.status_message = "Saved edits".to_string();
-                                        }
-                                        if ui.button("Reload").clicked() {
-                                            self.load_editor_from_selection();
-                                            self.status_message = "Reloaded script".to_string();
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.label("Tip: you can edit movement coordinates directly in the text.");
+                                    ui.label(format!("作成日時: {}", macro_data.created_at));
+                                    ui.label(format!("時間: {}ms", macro_data.duration_ms));
+                                    ui.label(format!("アクション数: {}", macro_data.actions.len()));
                                 }
                             } else {
-                                ui.label("Select a macro from the list on the left.");
-                                ui.label("");
-                                ui.label("How to use:");
-                                ui.label("1. Click Start Recording");
-                                ui.label("2. Use the keyboard and mouse");
-                                ui.label("3. Click Stop Recording");
-                                ui.label("4. Select a macro and click Play");
+                                ui.label("ヒント: 新規マクロを作成して名前を付け、.mkr で保存できます。");
                             }
                         });
                     });
@@ -436,13 +570,16 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([950.0, 650.0])
-            .with_title("Macro Recorder and Player"),
+            .with_title("マクロ録画・再生アプリ"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Macro Recorder and Player",
+        "マクロ録画・再生アプリ",
         options,
-        Box::new(|_cc| Box::new(MacroApp::new())),
+        Box::new(|cc| {
+            MacroApp::install_fonts(&cc.egui_ctx);
+            Box::new(MacroApp::new())
+        }),
     ).unwrap();
 }

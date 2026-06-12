@@ -34,7 +34,7 @@ impl Player {
     pub fn play(&mut self, macro_data: &MacroData, repeat_count: u32) {
         self.is_playing = true;
         self.clear_stop();
-        println!("Playback started: {}", macro_data.name);
+        println!("再生を開始しました: {}", macro_data.name);
 
         let unlimited = repeat_count == 0;
         let total_rounds = if unlimited { u32::MAX } else { repeat_count.max(1) };
@@ -78,13 +78,13 @@ impl Player {
         }
 
         self.is_playing = false;
-        println!("Playback finished");
+        println!("再生が終了しました");
     }
     
     pub fn stop(&mut self) {
         self.is_playing = false;
         self.request_stop();
-        println!("Playback stopped");
+        println!("再生を停止しました");
     }
     
     fn send_key(vk_code: u16, is_down: bool) {
