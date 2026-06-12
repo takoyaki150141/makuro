@@ -341,6 +341,30 @@ impl MacroApp {
 
 impl eframe::App for MacroApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::TopBottomPanel::top("top_menu_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("ファイル", |ui| {
+                    if ui.button("📄 新規作成").clicked() {
+                        self.new_macro();
+                        ui.close_menu();
+                    }
+                    if ui.button("📁 開く").clicked() {
+                        self.open_macro_dialog();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("💾 上書き保存").clicked() {
+                        self.save_current_macro();
+                        ui.close_menu();
+                    }
+                    if ui.button("💾 名前を付けて保存").clicked() {
+                        self.save_macro_dialog();
+                        ui.close_menu();
+                    }
+                });
+            });
+        });
+
         egui::TopBottomPanel::bottom("shortcuts_footer").show(ctx, |ui| {
             ui.separator();
             ui.label("ショートカット: F1 = 録画開始/停止, F2 = 再生, Alt+X = 録画開始, Alt+Z = 停止");
@@ -424,33 +448,14 @@ impl eframe::App for MacroApp {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width(200.0);
-                            ui.heading("ファイル操作");
+                            ui.heading("マクロ情報");
                             ui.add_space(5.0);
-
-                            if ui.button("📁 マクロを開く").clicked() {
-                                self.open_macro_dialog();
-                            }
-                            ui.add_space(5.0);
-                            if ui.button("💾 上書き保存").clicked() {
-                                self.save_current_macro();
-                            }
-                            ui.add_space(5.0);
-                            if ui.button("💾 名前を付けて保存").clicked() {
-                                self.save_macro_dialog();
-                            }
-                            ui.add_space(5.0);
-                            if ui.button("📄 新規作成").clicked() {
-                                self.new_macro();
-                            }
-
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
 
                             if let Some(path) = &self.current_path {
                                 ui.label("現在のファイル:");
-                                ui.label(path.file_name().and_then(|s| s.to_str()).unwrap_or("Unknown"));
-                                if ui.button("フォルダを開く").clicked() {
+                                ui.colored_label(egui::Color32::LIGHT_BLUE, path.file_name().and_then(|s| s.to_str()).unwrap_or("Unknown"));
+                                ui.add_space(5.0);
+                                if ui.button("📁 フォルダを開く").clicked() {
                                     if let Some(parent) = path.parent() {
                                         let _ = std::process::Command::new("explorer").arg(parent).spawn();
                                     }
@@ -458,6 +463,15 @@ impl eframe::App for MacroApp {
                             } else {
                                 ui.label("ファイル未保存");
                             }
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+
+                            ui.label("ヒント:");
+                            ui.label("上部メニューから");
+                            ui.label("マクロの保存や読み込みが");
+                            ui.label("可能です。");
                         });
 
                         ui.separator();
