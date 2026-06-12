@@ -1,0 +1,17 @@
+[package]
+name = "macro_recorder"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+windows = { version = "0.54", features = [
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Foundation"
+]}
+egui = "0.27"
+eframe = "0.27"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = "0.4"
+directories = "5.0"
