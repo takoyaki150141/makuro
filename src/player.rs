@@ -7,14 +7,14 @@ use std::{thread, time, mem};
 
 #[derive(Clone)]
 pub struct Player {
-    is_playing: bool,
+    is_playing: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
 }
 
 impl Player {
     pub fn new() -> Self {
         Self {
-            is_playing: false,
+            is_playing: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -28,11 +28,11 @@ impl Player {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.is_playing
+        self.is_playing.load(Ordering::SeqCst)
     }
     
     pub fn play(&mut self, macro_data: &MacroData, repeat_count: u32) {
-        self.is_playing = true;
+        self.is_playing.store(true, Ordering::SeqCst);
         self.clear_stop();
         println!("再生を開始しました: {}", macro_data.name);
 
@@ -77,12 +77,12 @@ impl Player {
             }
         }
 
-        self.is_playing = false;
+        self.is_playing.store(false, Ordering::SeqCst);
         println!("再生が終了しました");
     }
     
     pub fn stop(&mut self) {
-        self.is_playing = false;
+        self.is_playing.store(false, Ordering::SeqCst);
         self.request_stop();
         println!("再生を停止しました");
     }

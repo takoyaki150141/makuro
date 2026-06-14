@@ -46,6 +46,7 @@ struct MacroApp {
     repeat_count: u32,
     start_recording_requested: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
+    play_requested: Arc<AtomicBool>,
     status_message: String,
     
     // New UI state variables
@@ -77,6 +78,7 @@ impl MacroApp {
             repeat_count: 1,
             start_recording_requested: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
+            play_requested: Arc::new(AtomicBool::new(false)),
             status_message: "準備完了".to_string(),
             record_mouse_movement: false,
             selected_key_index: 0,
@@ -97,6 +99,7 @@ impl MacroApp {
         Self::spawn_global_hotkey_listener(
             app.start_recording_requested.clone(),
             app.stop_requested.clone(),
+            app.play_requested.clone(),
         );
 
         app
@@ -125,25 +128,20 @@ impl MacroApp {
         ctx.set_fonts(fonts);
     }
 
-    fn spawn_global_hotkey_listener(start_requested: Arc<AtomicBool>, stop_requested: Arc<AtomicBool>) {
+    fn spawn_global_hotkey_listener(start_recording_requested: Arc<AtomicBool>, stop_requested: Arc<AtomicBool>, play_requested: Arc<AtomicBool>) {
         thread::spawn(move || unsafe {
-            let start_id = 1;
-            let stop_id = 2;
-            let start_registered = RegisterHotKey(
-                None,
-                start_id,
-                HOT_KEY_MODIFIERS((MOD_ALT | MOD_NOREPEAT).0),
-                VK_X.0 as u32,
-            );
-            let stop_registered = RegisterHotKey(
-                None,
-                stop_id,
-                HOT_KEY_MODIFIERS((MOD_ALT | MOD_NOREPEAT).0),
-                VK_Z.0 as u32,
-            );
-            if start_registered.is_err() || stop_registered.is_err() {
-                let _ = UnregisterHotKey(None, start_id);
+            let record_id = 1; // Alt+C = 録画開始
+            let stop_id   = 2; // Alt+Z = 停止
+            let play_id   = 3; // Alt+X = 再生
+
+            let r1 = RegisterHotKey(None, record_id, HOT_KEY_MODIFIERS((MOD_ALT | MOD_NOREPEAT).0), VK_C.0 as u32);
+            let r2 = RegisterHotKey(None, stop_id,   HOT_KEY_MODIFIERS((MOD_ALT | MOD_NOREPEAT).0), VK_Z.0 as u32);
+            let r3 = RegisterHotKey(None, play_id,   HOT_KEY_MODIFIERS((MOD_ALT | MOD_NOREPEAT).0), VK_X.0 as u32);
+
+            if r1.is_err() || r2.is_err() || r3.is_err() {
+                let _ = UnregisterHotKey(None, record_id);
                 let _ = UnregisterHotKey(None, stop_id);
+                let _ = UnregisterHotKey(None, play_id);
                 return;
             }
 
@@ -151,19 +149,23 @@ impl MacroApp {
             while GetMessageW(&mut msg, None, 0, 0).into() {
                 if msg.message == WM_HOTKEY {
                     match msg.wParam.0 as i32 {
-                        x if x == start_id => {
-                            start_requested.store(true, Ordering::SeqCst);
+                        x if x == record_id => {
+                            start_recording_requested.store(true, Ordering::SeqCst);
                         }
                         x if x == stop_id => {
                             stop_requested.store(true, Ordering::SeqCst);
+                        }
+                        x if x == play_id => {
+                            play_requested.store(true, Ordering::SeqCst);
                         }
                         _ => {}
                     }
                 }
             }
 
-            let _ = UnregisterHotKey(None, start_id);
+            let _ = UnregisterHotKey(None, record_id);
             let _ = UnregisterHotKey(None, stop_id);
+            let _ = UnregisterHotKey(None, play_id);
         });
     }
 
@@ -385,7 +387,7 @@ impl MacroApp {
             }
         } else {
             self.recorder.start_recording();
-            self.status_message = "録画中... (F1 で停止)".to_string();
+            self.status_message = "録画中... (F1 または Alt+Z で停止)".to_string();
         }
     }
 
@@ -447,23 +449,26 @@ impl eframe::App for MacroApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title));
 
         // Global hotkey check (keyboard events mapped to window)
-        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
-            self.toggle_recording();
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::F2)) && !self.recorder.is_recording() {
-            self.play_current_macro();
-        }
-
-        if self.start_recording_requested.swap(false, Ordering::SeqCst) && !self.recorder.is_recording() {
-            self.toggle_recording();
+        // Alt+C = 録画開始（再生中は無効）
+        if self.start_recording_requested.swap(false, Ordering::SeqCst) {
+            if !self.player.is_playing() && !self.recorder.is_recording() {
+                self.toggle_recording();
+            }
         }
 
+        // Alt+X = 再生（録画中は無効）
+        if self.play_requested.swap(false, Ordering::SeqCst) {
+            if !self.recorder.is_recording() {
+                self.play_current_macro();
+            }
+        }
+
+        // Alt+Z = 停止（録画・再生どちらも停止）
         if self.stop_requested.swap(false, Ordering::SeqCst) {
             if self.recorder.is_recording() {
                 self.toggle_recording();
-                self.request_stop_all();
                 self.status_message = "録画を停止しました".to_string();
-            } else {
+            } else if self.player.is_playing() {
                 self.request_stop_all();
                 self.status_message = "再生を停止しました".to_string();
             }
@@ -492,17 +497,36 @@ impl eframe::App for MacroApp {
                 
                 ui.separator();
                 
-                let play_btn_label = if self.player.is_playing() { "▶ 再生中" } else { "▶ 再生" };
-                if ui.button(play_btn_label).on_hover_text("マクロの再生 (F2)").clicked() {
+                let is_recording = self.recorder.is_recording();
+                let is_playing = self.player.is_playing();
+
+                let play_btn_label = if is_playing { "▶ 再生中" } else { "▶ 再生" };
+                let play_btn = ui.add_enabled(
+                    !is_recording,
+                    egui::Button::new(play_btn_label),
+                );
+                if play_btn.on_hover_text(if is_recording {
+                    "録画中は再生できません"
+                } else {
+                    "マクロの再生 (Alt+X)"
+                }).clicked() {
                     self.play_current_macro();
                 }
-                
-                let record_btn_label = if self.recorder.is_recording() { "🔴 停止" } else { "🔴 録画" };
-                if ui.button(record_btn_label).on_hover_text("マクロの録画 (F1)").clicked() {
+
+                let record_btn_label = if is_recording { "🔴 録画停止" } else { "🔴 録画" };
+                let record_btn = ui.add_enabled(
+                    !is_playing,
+                    egui::Button::new(record_btn_label),
+                );
+                if record_btn.on_hover_text(if is_playing {
+                    "再生中は録画できません"
+                } else {
+                    "マクロの録画 (Alt+C)"
+                }).clicked() {
                     self.toggle_recording();
                 }
-                
-                if ui.button("⏹ 停止").on_hover_text("再生・録画の停止").clicked() {
+
+                if ui.button("⏹ 停止").on_hover_text("再生・録画の停止 (Alt+Z)").clicked() {
                     self.request_stop_all();
                     if self.recorder.is_recording() {
                         self.toggle_recording();
@@ -541,6 +565,10 @@ impl eframe::App for MacroApp {
                     status_lbl.push_str(&format!(" | アクション数: {} | 推定時間: {}ms", macro_data.actions.len(), macro_data.duration_ms));
                 }
                 ui.label(status_lbl);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label("ショートカット: Alt+C=録画, Alt+X=再生, Alt+Z=停止");
+                });
             });
             ui.add_space(2.0);
         });
@@ -558,7 +586,7 @@ impl eframe::App for MacroApp {
                             
                             // 1. キーボード (KBD)
                             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+                                ui.set_min_width(ui.available_width());
                                 ui.label(egui::RichText::new("キーボード (KBD)").strong());
                                 ui.add_space(2.0);
                                 
@@ -572,7 +600,9 @@ impl eframe::App for MacroApp {
                                                 ui.selectable_value(&mut self.selected_key_index, idx, *key_name);
                                             }
                                         });
-                                        
+                                });
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
                                     ui.label("状態");
                                     egui::ComboBox::from_id_source("kbd_state_select")
                                         .selected_text(match self.kbd_state {
@@ -629,7 +659,7 @@ impl eframe::App for MacroApp {
 
                             // 2. マウスボタン (MUS)
                             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+                                ui.set_min_width(ui.available_width());
                                 ui.label(egui::RichText::new("マウスボタン (MUS)").strong());
                                 ui.add_space(2.0);
                                 
@@ -647,7 +677,9 @@ impl eframe::App for MacroApp {
                                             ui.selectable_value(&mut self.mouse_btn, 1, "RIGHT");
                                             ui.selectable_value(&mut self.mouse_btn, 2, "MIDDLE");
                                         });
-                                        
+                                });
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
                                     ui.label("状態");
                                     egui::ComboBox::from_id_source("mouse_btn_state_select")
                                         .selected_text(match self.mouse_btn_state {
@@ -731,7 +763,7 @@ impl eframe::App for MacroApp {
 
                             // 3. マウス移動 (MMV)
                             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+                                ui.set_min_width(ui.available_width());
                                 ui.label(egui::RichText::new("マウス移動 (MMV)").strong());
                                 ui.add_space(2.0);
                                 
@@ -779,7 +811,7 @@ impl eframe::App for MacroApp {
 
                             // 4. 待機 (WAIT)
                             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+                                ui.set_min_width(ui.available_width());
                                 ui.label(egui::RichText::new("待機 (WAIT)").strong());
                                 ui.add_space(2.0);
                                 
