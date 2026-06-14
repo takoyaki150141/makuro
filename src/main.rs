@@ -4,7 +4,8 @@ mod player;
 
 use macro_data::{InputAction, MacroData};
 use recorder::Recorder;
-use player::Player;
+use player::{Player, PlayMode, WindowInfo, enumerate_windows};
+use windows::Win32::Foundation::HWND;
 use eframe::egui;
 use eframe::egui::{FontData, FontDefinitions, FontFamily};
 use std::fs;
@@ -43,6 +44,9 @@ struct MacroApp {
     current_path: Option<PathBuf>,
     macro_name: String,
     editor_text: String,
+    play_mode: PlayMode,
+    window_list: Vec<WindowInfo>,
+    selected_window_idx: usize,  // 0 = フォアグラウンド
     repeat_count: u32,
     start_recording_requested: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
@@ -75,6 +79,9 @@ impl MacroApp {
             current_path: None,
             macro_name: "新規マクロ".to_string(),
             editor_text: String::new(),
+            play_mode: PlayMode::SendInput,
+            window_list: Vec::new(),
+            selected_window_idx: 0,
             repeat_count: 1,
             start_recording_requested: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
@@ -355,12 +362,28 @@ impl MacroApp {
                 macro_to_play.actions = actions;
                 macro_to_play.calculate_duration();
 
-                self.status_message = format!("再生中: {}", macro_to_play.name);
+                // PostMessageモード時の対象ウィンドウ
+                let target_hwnd: Option<HWND> = if self.play_mode == PlayMode::PostMessage {
+                    if self.selected_window_idx == 0 {
+                        None // フォアグラウンドウィンドウ
+                    } else {
+                        self.window_list.get(self.selected_window_idx - 1).map(|w| w.hwnd)
+                    }
+                } else {
+                    None
+                };
+
+                let mode_label = match self.play_mode {
+                    PlayMode::SendInput   => "通常",
+                    PlayMode::PostMessage => "ウィンドウ送信",
+                };
+                self.status_message = format!("再生中 [{}]: {}", mode_label, macro_to_play.name);
                 self.player.clear_stop();
                 let repeat_count = self.repeat_count;
+                let mode = self.play_mode;
                 let mut player = self.player.clone();
                 thread::spawn(move || {
-                    player.play(&macro_to_play, repeat_count);
+                    player.play(&macro_to_play, repeat_count, mode, target_hwnd);
                 });
             }
             Err(err) => {
@@ -481,77 +504,135 @@ impl eframe::App for MacroApp {
         // Top Toolbar panel
         egui::TopBottomPanel::top("top_toolbar").show(ctx, |ui| {
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                if ui.button("📄 新規").on_hover_text("新規マクロ作成").clicked() {
-                    self.new_macro();
-                }
-                if ui.button("📁 開く").on_hover_text("マクロファイルを開く").clicked() {
-                    self.open_macro_dialog();
-                }
-                if ui.button("💾 保存").on_hover_text("マクロを保存").clicked() {
-                    self.save_current_macro();
-                }
-                if ui.button("💾✍ 別名").on_hover_text("名前を付けて保存").clicked() {
-                    self.save_macro_dialog();
-                }
-                
-                ui.separator();
-                
-                let is_recording = self.recorder.is_recording();
-                let is_playing = self.player.is_playing();
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("📄 新規").on_hover_text("新規マクロ作成").clicked() {
+                        self.new_macro();
+                    }
+                    if ui.button("📁 開く").on_hover_text("マクロファイルを開く").clicked() {
+                        self.open_macro_dialog();
+                    }
+                    if ui.button("💾 保存").on_hover_text("マクロを保存").clicked() {
+                        self.save_current_macro();
+                    }
+                    if ui.button("💾✍ 別名").on_hover_text("名前を付けて保存").clicked() {
+                        self.save_macro_dialog();
+                    }
 
-                let play_btn_label = if is_playing { "▶ 再生中" } else { "▶ 再生" };
-                let play_btn = ui.add_enabled(
-                    !is_recording,
-                    egui::Button::new(play_btn_label),
-                );
-                if play_btn.on_hover_text(if is_recording {
-                    "録画中は再生できません"
-                } else {
-                    "マクロの再生 (Alt+X)"
-                }).clicked() {
-                    self.play_current_macro();
-                }
+                    ui.separator();
 
-                let record_btn_label = if is_recording { "🔴 録画停止" } else { "🔴 録画" };
-                let record_btn = ui.add_enabled(
-                    !is_playing,
-                    egui::Button::new(record_btn_label),
-                );
-                if record_btn.on_hover_text(if is_playing {
-                    "再生中は録画できません"
-                } else {
-                    "マクロの録画 (Alt+C)"
-                }).clicked() {
-                    self.toggle_recording();
-                }
+                    let is_recording = self.recorder.is_recording();
+                    let is_playing = self.player.is_playing();
 
-                if ui.button("⏹ 停止").on_hover_text("再生・録画の停止 (Alt+Z)").clicked() {
-                    self.request_stop_all();
-                    if self.recorder.is_recording() {
+                    let play_btn_label = if is_playing { "▶ 再生中" } else { "▶ 再生" };
+                    let play_btn = ui.add_enabled(
+                        !is_recording,
+                        egui::Button::new(play_btn_label),
+                    );
+                    if play_btn.on_hover_text(if is_recording {
+                        "録画中は再生できません"
+                    } else {
+                        "マクロの再生 (Alt+X)"
+                    }).clicked() {
+                        self.play_current_macro();
+                    }
+
+                    let record_btn_label = if is_recording { "🔴 録画停止" } else { "🔴 録画" };
+                    let record_btn = ui.add_enabled(
+                        !is_playing,
+                        egui::Button::new(record_btn_label),
+                    );
+                    if record_btn.on_hover_text(if is_playing {
+                        "再生中は録画できません"
+                    } else {
+                        "マクロの録画 (Alt+C)"
+                    }).clicked() {
                         self.toggle_recording();
                     }
-                    self.status_message = "停止しました".to_string();
-                }
-                
-                ui.separator();
-                
-                ui.label("実行回数:");
-                ui.add(
-                    egui::DragValue::new(&mut self.repeat_count)
-                        .clamp_range(0..=9999)
-                        .speed(1),
-                );
-                
-                ui.separator();
-                
-                ui.label("マウス移動を記録:");
-                egui::ComboBox::from_id_source("record_mouse_combobox")
-                    .selected_text(if self.record_mouse_movement { "ON" } else { "OFF" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.record_mouse_movement, false, "OFF");
-                        ui.selectable_value(&mut self.record_mouse_movement, true, "ON");
-                    });
+
+                    if ui.button("⏹ 停止").on_hover_text("再生・録画の停止 (Alt+Z)").clicked() {
+                        self.request_stop_all();
+                        if self.recorder.is_recording() {
+                            self.toggle_recording();
+                        }
+                        self.status_message = "停止しました".to_string();
+                    }
+
+                    ui.separator();
+
+                    ui.label("実行回数:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.repeat_count)
+                            .clamp_range(0..=9999)
+                            .speed(1),
+                    );
+
+                    ui.separator();
+
+                    ui.label("マウスの記録:");
+                    egui::ComboBox::from_id_source("record_mouse_combobox")
+                        .selected_text(if self.record_mouse_movement { "ON" } else { "OFF" })
+                        .width(80.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.record_mouse_movement, false, "OFF");
+                            ui.selectable_value(&mut self.record_mouse_movement, true, "ON");
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("再生モード:");
+                    egui::ComboBox::from_id_source("play_mode_select")
+                        .selected_text(self.play_mode.label())
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.play_mode, PlayMode::SendInput,
+                                PlayMode::SendInput.label());
+                            ui.selectable_value(&mut self.play_mode, PlayMode::PostMessage,
+                                PlayMode::PostMessage.label());
+                        });
+
+                    // PostMessageモード時のみウィンドウ選択を表示
+                    if self.play_mode == PlayMode::PostMessage {
+                        ui.separator();
+
+                        if ui.button("🔄 更新").on_hover_text("ウィンドウ一覧を再取得").clicked() {
+                            self.window_list = enumerate_windows();
+                            self.selected_window_idx = 0;
+                        }
+
+                        let selected_label = if self.selected_window_idx == 0 {
+                            "フォアグラウンド".to_string()
+                        } else {
+                            self.window_list
+                                .get(self.selected_window_idx - 1)
+                                .map(|w| {
+                                    let t = &w.title;
+                                    if t.chars().count() > 30 {
+                                        format!("{}…", t.chars().take(30).collect::<String>())
+                                    } else {
+                                        t.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| "フォアグラウンド".to_string())
+                        };
+
+                        ui.label("対象ウィンドウ:");
+                        egui::ComboBox::from_id_source("window_select")
+                            .selected_text(selected_label)
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.selected_window_idx, 0, "フォアグラウンド（自動）");
+                                for (i, w) in self.window_list.iter().enumerate() {
+                                    let label = if w.title.chars().count() > 40 {
+                                        format!("{}…", w.title.chars().take(40).collect::<String>())
+                                    } else {
+                                        w.title.clone()
+                                    };
+                                    ui.selectable_value(&mut self.selected_window_idx, i + 1, label);
+                                }
+                            });
+                    }
+                });
             });
             ui.add_space(2.0);
         });
