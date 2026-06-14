@@ -68,22 +68,26 @@ impl Recorder {
         }
     }
     
-    pub fn update(&mut self) {
+    pub fn update(&mut self, record_mouse: bool) {
         if !self.is_recording() {
             return;
         }
         
         // Mouse position
-        let current_pos = self.get_mouse_position();
-        if current_pos != self.last_mouse_pos {
-            let now = Instant::now();
-            let elapsed = now.duration_since(self.last_time).as_millis() as u64;
-            if elapsed > 0 {
-                self.macro_data.add_action(InputAction::Wait(elapsed.min(5000)));
+        if record_mouse {
+            let current_pos = self.get_mouse_position();
+            if current_pos != self.last_mouse_pos {
+                let now = Instant::now();
+                let elapsed = now.duration_since(self.last_time).as_millis() as u64;
+                if elapsed > 0 {
+                    self.macro_data.add_action(InputAction::Wait(elapsed.min(5000)));
+                }
+                self.last_time = now;
+                self.macro_data.add_action(InputAction::MouseMove(current_pos.0, current_pos.1));
+                self.last_mouse_pos = current_pos;
             }
-            self.last_time = now;
-            self.macro_data.add_action(InputAction::MouseMove(current_pos.0, current_pos.1));
-            self.last_mouse_pos = current_pos;
+        } else {
+            self.last_mouse_pos = self.get_mouse_position();
         }
         
         // Mouse buttons

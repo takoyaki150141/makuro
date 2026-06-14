@@ -15,6 +15,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureTarget {
+    MouseBtnCoords,
+    MouseMoveCoords,
+}
+
+const KEYS: &[(&str, u16)] = &[
+    ("A", 0x41), ("B", 0x42), ("C", 0x43), ("D", 0x44), ("E", 0x45), ("F", 0x46),
+    ("G", 0x47), ("H", 0x48), ("I", 0x49), ("J", 0x4A), ("K", 0x4B), ("L", 0x4C),
+    ("M", 0x4D), ("N", 0x4E), ("O", 0x4F), ("P", 0x50), ("Q", 0x51), ("R", 0x52),
+    ("S", 0x53), ("T", 0x54), ("U", 0x55), ("V", 0x56), ("W", 0x57), ("X", 0x58),
+    ("Y", 0x59), ("Z", 0x5A),
+    ("0", 0x30), ("1", 0x31), ("2", 0x32), ("3", 0x33), ("4", 0x34),
+    ("5", 0x35), ("6", 0x36), ("7", 0x37), ("8", 0x38), ("9", 0x39),
+    ("Space", 0x20), ("Enter", 0x0D), ("Escape", 0x1B), ("Tab", 0x09), ("Backspace", 0x08),
+    ("Shift", 0x10), ("Ctrl", 0x11), ("Alt", 0x12),
+    ("↑", 0x26), ("↓", 0x28), ("←", 0x25), ("→", 0x27),
+    ("F1", 0x70), ("F2", 0x71), ("F3", 0x72), ("F4", 0x73), ("F5", 0x74), ("F6", 0x75),
+    ("F7", 0x76), ("F8", 0x77), ("F9", 0x78), ("F10", 0x79), ("F11", 0x7A), ("F12", 0x7B),
+];
+
 struct MacroApp {
     recorder: Recorder,
     player: Player,
@@ -26,6 +47,22 @@ struct MacroApp {
     start_recording_requested: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
     status_message: String,
+    
+    // New UI state variables
+    record_mouse_movement: bool,
+    selected_key_index: usize,
+    kbd_state: usize,
+    kbd_wait_ms: u64,
+    mouse_btn: usize,
+    mouse_btn_state: usize,
+    mouse_x: i32,
+    mouse_y: i32,
+    mouse_btn_wait_ms: u64,
+    move_x: i32,
+    move_y: i32,
+    mouse_move_wait_ms: u64,
+    wait_time_ms: u64,
+    coordinate_capture_timer: Option<(std::time::Instant, CaptureTarget)>,
 }
 
 impl MacroApp {
@@ -41,6 +78,20 @@ impl MacroApp {
             start_recording_requested: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             status_message: "準備完了".to_string(),
+            record_mouse_movement: false,
+            selected_key_index: 0,
+            kbd_state: 0,
+            kbd_wait_ms: 200,
+            mouse_btn: 0,
+            mouse_btn_state: 0,
+            mouse_x: 0,
+            mouse_y: 0,
+            mouse_btn_wait_ms: 200,
+            move_x: 0,
+            move_y: 0,
+            mouse_move_wait_ms: 200,
+            wait_time_ms: 1000,
+            coordinate_capture_timer: None,
         };
 
         Self::spawn_global_hotkey_listener(
@@ -337,198 +388,440 @@ impl MacroApp {
             self.status_message = "録画中... (F1 で停止)".to_string();
         }
     }
+
+    fn insert_editor_text(&mut self, text: &str) {
+        if !self.editor_text.is_empty() && !self.editor_text.ends_with('\n') {
+            self.editor_text.push('\n');
+        }
+        self.editor_text.push_str(text);
+        
+        if let Ok(actions) = Self::parse_actions(&self.editor_text) {
+            let mut macro_data = self.current_macro.clone().unwrap_or_else(|| MacroData::new(self.macro_name.clone()));
+            macro_data.name = self.macro_name.clone();
+            macro_data.actions = actions;
+            macro_data.calculate_duration();
+            self.current_macro = Some(macro_data);
+        }
+    }
 }
 
 impl eframe::App for MacroApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::TopBottomPanel::top("top_menu_bar").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("ファイル", |ui| {
-                    if ui.button("📄 新規作成").clicked() {
-                        self.new_macro();
-                        ui.close_menu();
+        // Handle delayed coordinate capture
+        if let Some((start_time, target)) = self.coordinate_capture_timer {
+            let elapsed = start_time.elapsed().as_millis();
+            if elapsed >= 2000 {
+                unsafe {
+                    let mut point = windows::Win32::Foundation::POINT::default();
+                    let _ = GetCursorPos(&mut point);
+                    match target {
+                        CaptureTarget::MouseBtnCoords => {
+                            self.mouse_x = point.x;
+                            self.mouse_y = point.y;
+                        }
+                        CaptureTarget::MouseMoveCoords => {
+                            self.move_x = point.x;
+                            self.move_y = point.y;
+                        }
                     }
-                    if ui.button("📁 開く").clicked() {
-                        self.open_macro_dialog();
-                        ui.close_menu();
+                }
+                self.status_message = "座標を取得しました。".to_string();
+                self.coordinate_capture_timer = None;
+            } else {
+                let remaining = 2.0 - (elapsed as f32 / 1000.0);
+                self.status_message = format!("{:.1}秒後に座標を取得します。目的の場所に移動してください...", remaining);
+            }
+        }
+
+        // Dynamically update window title
+        let window_title = if let Some(path) = &self.current_path {
+            let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("Unknown");
+            format!("かんたんキーマクロ Ver.1.0.2.0 - {}", filename)
+        } else {
+            "かんたんキーマクロ Ver.1.0.2.0".to_string()
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title));
+
+        // Global hotkey check (keyboard events mapped to window)
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.toggle_recording();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F2)) && !self.recorder.is_recording() {
+            self.play_current_macro();
+        }
+
+        if self.start_recording_requested.swap(false, Ordering::SeqCst) && !self.recorder.is_recording() {
+            self.toggle_recording();
+        }
+
+        if self.stop_requested.swap(false, Ordering::SeqCst) {
+            if self.recorder.is_recording() {
+                self.toggle_recording();
+                self.request_stop_all();
+                self.status_message = "録画を停止しました".to_string();
+            } else {
+                self.request_stop_all();
+                self.status_message = "再生を停止しました".to_string();
+            }
+        }
+
+        if self.recorder.is_recording() {
+            self.recorder.update(self.record_mouse_movement);
+        }
+
+        // Top Toolbar panel
+        egui::TopBottomPanel::top("top_toolbar").show(ctx, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if ui.button("📄 新規").on_hover_text("新規マクロ作成").clicked() {
+                    self.new_macro();
+                }
+                if ui.button("📁 開く").on_hover_text("マクロファイルを開く").clicked() {
+                    self.open_macro_dialog();
+                }
+                if ui.button("💾 保存").on_hover_text("マクロを保存").clicked() {
+                    self.save_current_macro();
+                }
+                if ui.button("💾✍ 別名").on_hover_text("名前を付けて保存").clicked() {
+                    self.save_macro_dialog();
+                }
+                
+                ui.separator();
+                
+                let play_btn_label = if self.player.is_playing() { "▶ 再生中" } else { "▶ 再生" };
+                if ui.button(play_btn_label).on_hover_text("マクロの再生 (F2)").clicked() {
+                    self.play_current_macro();
+                }
+                
+                let record_btn_label = if self.recorder.is_recording() { "🔴 停止" } else { "🔴 録画" };
+                if ui.button(record_btn_label).on_hover_text("マクロの録画 (F1)").clicked() {
+                    self.toggle_recording();
+                }
+                
+                if ui.button("⏹ 停止").on_hover_text("再生・録画の停止").clicked() {
+                    self.request_stop_all();
+                    if self.recorder.is_recording() {
+                        self.toggle_recording();
                     }
-                    ui.separator();
-                    if ui.button("💾 上書き保存").clicked() {
-                        self.save_current_macro();
-                        ui.close_menu();
-                    }
-                    if ui.button("💾 名前を付けて保存").clicked() {
-                        self.save_macro_dialog();
-                        ui.close_menu();
-                    }
+                    self.status_message = "停止しました".to_string();
+                }
+                
+                ui.separator();
+                
+                ui.label("実行回数:");
+                ui.add(
+                    egui::DragValue::new(&mut self.repeat_count)
+                        .clamp_range(0..=9999)
+                        .speed(1),
+                );
+                
+                ui.separator();
+                
+                ui.label("マウス移動を記録:");
+                egui::ComboBox::from_id_source("record_mouse_combobox")
+                    .selected_text(if self.record_mouse_movement { "ON" } else { "OFF" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.record_mouse_movement, false, "OFF");
+                        ui.selectable_value(&mut self.record_mouse_movement, true, "ON");
+                    });
+            });
+            ui.add_space(2.0);
+        });
+
+        // Bottom Status bar panel
+        egui::TopBottomPanel::bottom("bottom_status_bar").show(ctx, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let mut status_lbl = format!("状態: {}", self.status_message);
+                if let Some(macro_data) = &self.current_macro {
+                    status_lbl.push_str(&format!(" | アクション数: {} | 推定時間: {}ms", macro_data.actions.len(), macro_data.duration_ms));
+                }
+                ui.label(status_lbl);
+                
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.hyperlink_to("不具合修正や機能追加を依頼", "https://example.com/bugs");
+                    ui.add_space(10.0);
+                    ui.hyperlink_to("実用的なミニツール多数公開中", "https://example.com/tools");
                 });
             });
+            ui.add_space(2.0);
         });
 
-        egui::TopBottomPanel::bottom("shortcuts_footer").show(ctx, |ui| {
-            ui.separator();
-            ui.label("ショートカット: F1 = 録画開始/停止, F2 = 再生, Alt+X = 録画開始, Alt+Z = 停止");
-        });
-
+        // Central Panel
         egui::CentralPanel::default().show(ctx, |ui| {
-            if ui.input(|i| i.key_pressed(egui::Key::F1)) {
-                self.toggle_recording();
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::F2)) && !self.recorder.is_recording() {
-                self.play_current_macro();
-            }
+            ui.horizontal(|ui| {
+                // Left Column: Text editor
+                let left_width = ui.available_width() - 310.0;
+                ui.vertical(|ui| {
+                    ui.set_width(left_width);
+                    
+                    let text_edit_height = ui.available_height() - 10.0;
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            ui.add_sized(
+                                [left_width, text_edit_height],
+                                egui::TextEdit::multiline(&mut self.editor_text)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_rows(20)
+                                    .lock_focus(true)
+                                    .desired_width(left_width),
+                            );
+                        });
+                });
 
-            if self.start_recording_requested.swap(false, Ordering::SeqCst) && !self.recorder.is_recording() {
-                self.toggle_recording();
-            }
+                ui.separator();
 
-            if self.stop_requested.swap(false, Ordering::SeqCst) {
-                if self.recorder.is_recording() {
-                    self.toggle_recording();
-                    self.request_stop_all();
-                    self.status_message = "録画を停止しました".to_string();
-                } else {
-                    self.request_stop_all();
-                    self.status_message = "再生を停止しました".to_string();
-                }
-            }
-
-                    if self.recorder.is_recording() {
-                        self.recorder.update();
-                    }
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false; 2])
-                .show(ui, |ui| {
-                    ui.heading("マクロ録画・再生アプリ (Windows)");
-                    ui.separator();
-
-                    ui.horizontal(|ui| {
-                        if self.recorder.is_recording() {
-                            if ui.button("録画停止 (F1)").clicked() {
-                                self.toggle_recording();
-                            }
-                        } else {
-                            if ui.button("録画開始 (F1)").clicked() {
-                                self.toggle_recording();
-                            }
-                        }
-
-                        ui.add_space(10.0);
-
-                        ui.label("繰り返し回数:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.repeat_count)
-                                .clamp_range(0..=9999)
-                                .speed(1),
-                        );
-                        ui.label("0 = 無限");
-
-                        ui.add_space(10.0);
-
-                        if ui.button("再生 (F2)").clicked() {
-                            self.play_current_macro();
-                        }
-
-                        ui.add_space(10.0);
-
-                        if self.recorder.is_recording() {
-                            ui.colored_label(egui::Color32::RED, "録画中");
-                        } else if self.current_macro.is_some() {
-                            ui.colored_label(egui::Color32::GREEN, "読み込み済み");
-                        } else {
-                            ui.label("待機中");
-                        }
+                // Right Column: Group boxes for inserting actions
+                ui.vertical(|ui| {
+                    ui.set_width(290.0);
+                    
+                    // 1. キーボード (KBD)
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new("キーボード (KBD)").strong());
+                        ui.add_space(2.0);
+                        
+                        ui.horizontal(|ui| {
+                            ui.label("キー");
+                            let current_key_label = KEYS[self.selected_key_index].0;
+                            egui::ComboBox::from_id_source("kbd_key_select")
+                                .selected_text(current_key_label)
+                                .show_ui(ui, |ui| {
+                                    for (idx, (key_name, _)) in KEYS.iter().enumerate() {
+                                        ui.selectable_value(&mut self.selected_key_index, idx, *key_name);
+                                    }
+                                });
+                                
+                            ui.label("状態");
+                            egui::ComboBox::from_id_source("kbd_state_select")
+                                .selected_text(match self.kbd_state {
+                                    0 => "CLICK",
+                                    1 => "DOWN",
+                                    2 => "UP",
+                                    _ => "CLICK",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.kbd_state, 0, "CLICK");
+                                    ui.selectable_value(&mut self.kbd_state, 1, "DOWN");
+                                    ui.selectable_value(&mut self.kbd_state, 2, "UP");
+                                });
+                        });
+                        ui.add_space(2.0);
+                        
+                        ui.horizontal(|ui| {
+                            ui.label("ウェイト");
+                            ui.add(
+                                egui::DragValue::new(&mut self.kbd_wait_ms)
+                                    .clamp_range(0..=60000)
+                                    .speed(10),
+                            );
+                            ui.label("ms");
+                            
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("挿入").clicked() {
+                                    let vk = KEYS[self.selected_key_index].1;
+                                    let mut to_insert = String::new();
+                                    match self.kbd_state {
+                                        0 => { // CLICK
+                                            to_insert.push_str(&format!("KEYDOWN {}\n", vk));
+                                            to_insert.push_str(&format!("WAIT {}\n", self.kbd_wait_ms));
+                                            to_insert.push_str(&format!("KEYUP {}\n", vk));
+                                            to_insert.push_str(&format!("WAIT {}", self.kbd_wait_ms));
+                                        }
+                                        1 => { // DOWN
+                                            to_insert.push_str(&format!("KEYDOWN {}\n", vk));
+                                            to_insert.push_str(&format!("WAIT {}", self.kbd_wait_ms));
+                                        }
+                                        2 => { // UP
+                                            to_insert.push_str(&format!("KEYUP {}\n", vk));
+                                            to_insert.push_str(&format!("WAIT {}", self.kbd_wait_ms));
+                                        }
+                                        _ => {}
+                                    }
+                                    self.insert_editor_text(&to_insert);
+                                }
+                            });
+                        });
                     });
 
-                    ui.add_space(10.0);
-                    ui.label(format!("状態: {}", self.status_message));
-                    ui.separator();
+                    ui.add_space(4.0);
 
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(200.0);
-                            ui.heading("マクロ情報");
-                            ui.add_space(5.0);
-
-                            if let Some(path) = &self.current_path {
-                                ui.label("現在のファイル:");
-                                ui.colored_label(egui::Color32::LIGHT_BLUE, path.file_name().and_then(|s| s.to_str()).unwrap_or("Unknown"));
-                                ui.add_space(5.0);
-                                if ui.button("📁 フォルダを開く").clicked() {
-                                    if let Some(parent) = path.parent() {
-                                        let _ = std::process::Command::new("explorer").arg(parent).spawn();
-                                    }
-                                }
-                            } else {
-                                ui.label("ファイル未保存");
-                            }
-
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-
-                            ui.label("ヒント:");
-                            ui.label("上部メニューから");
-                            ui.label("マクロの保存や読み込みが");
-                            ui.label("可能です。");
+                    // 2. マウスボタン (MUS)
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new("マウスボタン (MUS)").strong());
+                        ui.add_space(2.0);
+                        
+                        ui.horizontal(|ui| {
+                            ui.label("ボタン");
+                            egui::ComboBox::from_id_source("mouse_btn_select")
+                                .selected_text(match self.mouse_btn {
+                                    0 => "LEFT",
+                                    1 => "RIGHT",
+                                    2 => "MIDDLE",
+                                    _ => "LEFT",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.mouse_btn, 0, "LEFT");
+                                    ui.selectable_value(&mut self.mouse_btn, 1, "RIGHT");
+                                    ui.selectable_value(&mut self.mouse_btn, 2, "MIDDLE");
+                                });
+                                
+                            ui.label("状態");
+                            egui::ComboBox::from_id_source("mouse_btn_state_select")
+                                .selected_text(match self.mouse_btn_state {
+                                    0 => "CLICK",
+                                    1 => "DOWN",
+                                    2 => "UP",
+                                    _ => "CLICK",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.mouse_btn_state, 0, "CLICK");
+                                    ui.selectable_value(&mut self.mouse_btn_state, 1, "DOWN");
+                                    ui.selectable_value(&mut self.mouse_btn_state, 2, "UP");
+                                });
                         });
-
-                        ui.separator();
-
-                        ui.vertical(|ui| {
-                            ui.heading("編集");
-                            ui.add_space(5.0);
-
-                            ui.horizontal(|ui| {
-                                ui.label("名前:");
-                                ui.text_edit_singleline(&mut self.macro_name);
-                            });
-                            ui.add_space(4.0);
-                            ui.label("下のテキストを編集してください:");
-                            ui.label("MOVE x y | KEYDOWN n | KEYUP n | MOUSEDOWN left/right/middle | MOUSEUP ... | WAIT ms | WHEEL dx dy");
-                            ui.add_space(6.0);
-
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_min_height(320.0);
-                                ui.set_max_height(320.0);
-                                ui.set_width(ui.available_width());
-                                egui::ScrollArea::vertical()
-                                    .auto_shrink([false; 2])
-                                    .show(ui, |ui| {
-                                        ui.add_sized(
-                                            [ui.available_width(), 320.0],
-                                            egui::TextEdit::multiline(&mut self.editor_text)
-                                                .font(egui::TextStyle::Monospace)
-                                                .desired_rows(18)
-                                                .lock_focus(true)
-                                                .desired_width(f32::INFINITY),
-                                        );
-                                    });
-                            });
-
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("保存して更新").clicked() {
-                                    self.save_current_macro();
-                                }
-                                if ui.button("元に戻す").clicked() {
-                                    if let Some(path) = self.current_path.clone() {
-                                        self.load_macro_from_file(path);
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            if let Some(macro_data) = &self.current_macro {
-                                ui.label(format!("作成日時: {}", macro_data.created_at));
-                                ui.label(format!("推定時間: {}ms", macro_data.duration_ms));
-                                ui.label(format!("アクション数: {}", macro_data.actions.len()));
-                            } else {
-                                ui.label("ヒント: 録画するか、既存のマクロを開いてください。");
+                        ui.add_space(2.0);
+                        
+                        ui.horizontal(|ui| {
+                            ui.label("座標");
+                            ui.add(
+                                egui::DragValue::new(&mut self.mouse_x)
+                                    .clamp_range(0..=9999)
+                                    .speed(1),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.mouse_y)
+                                    .clamp_range(0..=9999)
+                                    .speed(1),
+                            );
+                            
+                            if ui.button("...").on_hover_text("2秒後に現在位置の座標を取得します").clicked() {
+                                self.coordinate_capture_timer = Some((
+                                    std::time::Instant::now(),
+                                    CaptureTarget::MouseBtnCoords,
+                                ));
                             }
+                        });
+                        ui.add_space(2.0);
+                        
+                        ui.horizontal(|ui| {
+                            ui.label("ウェイト");
+                            ui.add(
+                                egui::DragValue::new(&mut self.mouse_btn_wait_ms)
+                                    .clamp_range(0..=60000)
+                                    .speed(10),
+                            );
+                            ui.label("ms");
+                            
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("挿入").clicked() {
+                                    let btn_str = match self.mouse_btn {
+                                        0 => "left",
+                                        1 => "right",
+                                        2 => "middle",
+                                        _ => "left",
+                                    };
+                                    let mut to_insert = format!("MOVE {} {}\n", self.mouse_x, self.mouse_y);
+                                    match self.mouse_btn_state {
+                                        0 => { // CLICK
+                                            to_insert.push_str(&format!("MOUSEDOWN {}\n", btn_str));
+                                            to_insert.push_str(&format!("WAIT {}\n", self.mouse_btn_wait_ms));
+                                            to_insert.push_str(&format!("MOUSEUP {}\n", btn_str));
+                                            to_insert.push_str(&format!("WAIT {}", self.mouse_btn_wait_ms));
+                                        }
+                                        1 => { // DOWN
+                                            to_insert.push_str(&format!("MOUSEDOWN {}\n", btn_str));
+                                            to_insert.push_str(&format!("WAIT {}", self.mouse_btn_wait_ms));
+                                        }
+                                        2 => { // UP
+                                            to_insert.push_str(&format!("MOUSEUP {}\n", btn_str));
+                                            to_insert.push_str(&format!("WAIT {}", self.mouse_btn_wait_ms));
+                                        }
+                                        _ => {}
+                                    }
+                                    self.insert_editor_text(&to_insert);
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(4.0);
+
+                    // 3. マウス移動 (MMV)
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new("マウス移動 (MMV)").strong());
+                        ui.add_space(2.0);
+                        
+                        ui.horizontal(|ui| {
+                            ui.label("座標");
+                            ui.add(
+                                egui::DragValue::new(&mut self.move_x)
+                                    .clamp_range(0..=9999)
+                                    .speed(1),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.move_y)
+                                    .clamp_range(0..=9999)
+                                    .speed(1),
+                            );
+                            
+                            if ui.button("...").on_hover_text("2秒後に現在位置の座標を取得します").clicked() {
+                                self.coordinate_capture_timer = Some((
+                                    std::time::Instant::now(),
+                                    CaptureTarget::MouseMoveCoords,
+                                ));
+                            }
+                        });
+                        ui.add_space(2.0);
+                        
+                        ui.horizontal(|ui| {
+                            ui.label("ウェイト");
+                            ui.add(
+                                egui::DragValue::new(&mut self.mouse_move_wait_ms)
+                                    .clamp_range(0..=60000)
+                                    .speed(10),
+                            );
+                            ui.label("ms");
+                            
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("挿入").clicked() {
+                                    let to_insert = format!("MOVE {} {}\nWAIT {}", self.move_x, self.move_y, self.mouse_move_wait_ms);
+                                    self.insert_editor_text(&to_insert);
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(4.0);
+
+                    // 4. 待機 (WAIT)
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new("待機 (WAIT)").strong());
+                        ui.add_space(2.0);
+                        
+                        ui.horizontal(|ui| {
+                            ui.label("ウェイト");
+                            ui.add(
+                                egui::DragValue::new(&mut self.wait_time_ms)
+                                    .clamp_range(0..=60000)
+                                    .speed(10),
+                            );
+                            ui.label("ms");
+                            
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("挿入").clicked() {
+                                    let to_insert = format!("WAIT {}", self.wait_time_ms);
+                                    self.insert_editor_text(&to_insert);
+                                }
+                            });
                         });
                     });
                 });
+            });
         });
 
         ctx.request_repaint();
@@ -538,8 +831,8 @@ impl eframe::App for MacroApp {
 fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([950.0, 650.0])
-            .with_title("マクロ録画・再生アプリ"),
+            .with_inner_size([880.0, 580.0])
+            .with_title("かんたんキーマクロ Ver.1.0.2.0"),
         ..Default::default()
     };
 
