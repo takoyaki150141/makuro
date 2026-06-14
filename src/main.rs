@@ -440,9 +440,9 @@ impl eframe::App for MacroApp {
         // Dynamically update window title
         let window_title = if let Some(path) = &self.current_path {
             let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("Unknown");
-            format!("かんたんキーマクロ Ver.1.0.2.0 - {}", filename)
+            format!("マクロ録画・再生アプリ Ver.1.0.2.0 - {}", filename)
         } else {
-            "かんたんキーマクロ Ver.1.0.2.0".to_string()
+            "マクロ録画・再生アプリ Ver.1.0.2.0".to_string()
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title));
 
@@ -541,12 +541,6 @@ impl eframe::App for MacroApp {
                     status_lbl.push_str(&format!(" | アクション数: {} | 推定時間: {}ms", macro_data.actions.len(), macro_data.duration_ms));
                 }
                 ui.label(status_lbl);
-                
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.hyperlink_to("不具合修正や機能追加を依頼", "https://example.com/bugs");
-                    ui.add_space(10.0);
-                    ui.hyperlink_to("実用的なミニツール多数公開中", "https://example.com/tools");
-                });
             });
             ui.add_space(2.0);
         });
@@ -830,12 +824,12 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([815.0, 562.0])
-            .with_title("かんたんキーマクロ Ver.1.0.2.0"),
+            .with_title("マクロ録画・再生アプリ Ver.1.0.2.0"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "かんたんキーマクロ_v3",
+        "マクロ録画・再生アプリ_v4",
         options,
         Box::new(|cc| {
             MacroApp::install_fonts(&cc.egui_ctx);
