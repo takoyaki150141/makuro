@@ -406,6 +406,10 @@ impl MacroApp {
 }
 
 impl eframe::App for MacroApp {
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Handle delayed coordinate capture
         if let Some((start_time, target)) = self.coordinate_capture_timer {
@@ -547,281 +551,275 @@ impl eframe::App for MacroApp {
             ui.add_space(2.0);
         });
 
-        // Central Panel
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                // Left Column: Text editor
-                let left_width = ui.available_width() - 310.0;
-                ui.vertical(|ui| {
-                    ui.set_width(left_width);
-                    
-                    let text_edit_height = ui.available_height() - 10.0;
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false; 2])
-                        .show(ui, |ui| {
-                            ui.add_sized(
-                                [left_width, text_edit_height],
-                                egui::TextEdit::multiline(&mut self.editor_text)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_rows(20)
-                                    .lock_focus(true)
-                                    .desired_width(left_width),
-                            );
-                        });
-                });
-
-                ui.separator();
-
-                // Right Column: Group boxes for inserting actions
-                ui.vertical(|ui| {
-                    ui.set_width(290.0);
-                    
-                    // 1. キーボード (KBD)
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(egui::RichText::new("キーボード (KBD)").strong());
-                        ui.add_space(2.0);
-                        
-                        ui.horizontal(|ui| {
-                            ui.label("キー");
-                            let current_key_label = KEYS[self.selected_key_index].0;
-                            egui::ComboBox::from_id_source("kbd_key_select")
-                                .selected_text(current_key_label)
-                                .show_ui(ui, |ui| {
-                                    for (idx, (key_name, _)) in KEYS.iter().enumerate() {
-                                        ui.selectable_value(&mut self.selected_key_index, idx, *key_name);
-                                    }
-                                });
+        // Right Side Panel (for settings/insertion groups)
+        egui::SidePanel::right("right_panel")
+            .resizable(false)
+            .default_width(290.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(280.0);
+                            
+                            // 1. キーボード (KBD)
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new("キーボード (KBD)").strong());
+                                ui.add_space(2.0);
                                 
-                            ui.label("状態");
-                            egui::ComboBox::from_id_source("kbd_state_select")
-                                .selected_text(match self.kbd_state {
-                                    0 => "CLICK",
-                                    1 => "DOWN",
-                                    2 => "UP",
-                                    _ => "CLICK",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.kbd_state, 0, "CLICK");
-                                    ui.selectable_value(&mut self.kbd_state, 1, "DOWN");
-                                    ui.selectable_value(&mut self.kbd_state, 2, "UP");
+                                ui.horizontal(|ui| {
+                                    ui.label("キー");
+                                    let current_key_label = KEYS[self.selected_key_index].0;
+                                    egui::ComboBox::from_id_source("kbd_key_select")
+                                        .selected_text(current_key_label)
+                                        .show_ui(ui, |ui| {
+                                            for (idx, (key_name, _)) in KEYS.iter().enumerate() {
+                                                ui.selectable_value(&mut self.selected_key_index, idx, *key_name);
+                                            }
+                                        });
+                                        
+                                    ui.label("状態");
+                                    egui::ComboBox::from_id_source("kbd_state_select")
+                                        .selected_text(match self.kbd_state {
+                                            0 => "CLICK",
+                                            1 => "DOWN",
+                                            2 => "UP",
+                                            _ => "CLICK",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.kbd_state, 0, "CLICK");
+                                            ui.selectable_value(&mut self.kbd_state, 1, "DOWN");
+                                            ui.selectable_value(&mut self.kbd_state, 2, "UP");
+                                        });
                                 });
-                        });
-                        ui.add_space(2.0);
-                        
-                        ui.horizontal(|ui| {
-                            ui.label("ウェイト");
-                            ui.add(
-                                egui::DragValue::new(&mut self.kbd_wait_ms)
-                                    .clamp_range(0..=60000)
-                                    .speed(10),
-                            );
-                            ui.label("ms");
-                            
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("挿入").clicked() {
-                                    let vk = KEYS[self.selected_key_index].1;
-                                    let mut to_insert = String::new();
-                                    match self.kbd_state {
-                                        0 => { // CLICK
-                                            to_insert.push_str(&format!("KEYDOWN {}\n", vk));
-                                            to_insert.push_str(&format!("WAIT {}\n", self.kbd_wait_ms));
-                                            to_insert.push_str(&format!("KEYUP {}\n", vk));
-                                            to_insert.push_str(&format!("WAIT {}", self.kbd_wait_ms));
-                                        }
-                                        1 => { // DOWN
-                                            to_insert.push_str(&format!("KEYDOWN {}\n", vk));
-                                            to_insert.push_str(&format!("WAIT {}", self.kbd_wait_ms));
-                                        }
-                                        2 => { // UP
-                                            to_insert.push_str(&format!("KEYUP {}\n", vk));
-                                            to_insert.push_str(&format!("WAIT {}", self.kbd_wait_ms));
-                                        }
-                                        _ => {}
-                                    }
-                                    self.insert_editor_text(&to_insert);
-                                }
-                            });
-                        });
-                    });
-
-                    ui.add_space(4.0);
-
-                    // 2. マウスボタン (MUS)
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(egui::RichText::new("マウスボタン (MUS)").strong());
-                        ui.add_space(2.0);
-                        
-                        ui.horizontal(|ui| {
-                            ui.label("ボタン");
-                            egui::ComboBox::from_id_source("mouse_btn_select")
-                                .selected_text(match self.mouse_btn {
-                                    0 => "LEFT",
-                                    1 => "RIGHT",
-                                    2 => "MIDDLE",
-                                    _ => "LEFT",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.mouse_btn, 0, "LEFT");
-                                    ui.selectable_value(&mut self.mouse_btn, 1, "RIGHT");
-                                    ui.selectable_value(&mut self.mouse_btn, 2, "MIDDLE");
-                                });
+                                ui.add_space(2.0);
                                 
-                            ui.label("状態");
-                            egui::ComboBox::from_id_source("mouse_btn_state_select")
-                                .selected_text(match self.mouse_btn_state {
-                                    0 => "CLICK",
-                                    1 => "DOWN",
-                                    2 => "UP",
-                                    _ => "CLICK",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.mouse_btn_state, 0, "CLICK");
-                                    ui.selectable_value(&mut self.mouse_btn_state, 1, "DOWN");
-                                    ui.selectable_value(&mut self.mouse_btn_state, 2, "UP");
+                                ui.horizontal(|ui| {
+                                    ui.label("ウェイト");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.kbd_wait_ms)
+                                            .clamp_range(0..=60000)
+                                            .speed(10),
+                                    );
+                                    ui.label("ms");
+                                    
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("挿入").clicked() {
+                                            let vk = KEYS[self.selected_key_index].1;
+                                            let mut to_insert = String::new();
+                                            match self.kbd_state {
+                                                0 => { // CLICK
+                                                    to_insert.push_str(&format!("KEYDOWN {}\n", vk));
+                                                    to_insert.push_str(&format!("WAIT {}\n", self.kbd_wait_ms));
+                                                    to_insert.push_str(&format!("KEYUP {}\n", vk));
+                                                    to_insert.push_str(&format!("WAIT {}", self.kbd_wait_ms));
+                                                }
+                                                1 => { // DOWN
+                                                    to_insert.push_str(&format!("KEYDOWN {}\n", vk));
+                                                    to_insert.push_str(&format!("WAIT {}", self.kbd_wait_ms));
+                                                }
+                                                2 => { // UP
+                                                    to_insert.push_str(&format!("KEYUP {}\n", vk));
+                                                    to_insert.push_str(&format!("WAIT {}", self.kbd_wait_ms));
+                                                }
+                                                _ => {}
+                                            }
+                                            self.insert_editor_text(&to_insert);
+                                        }
+                                    });
                                 });
-                        });
-                        ui.add_space(2.0);
-                        
-                        ui.horizontal(|ui| {
-                            ui.label("座標");
-                            ui.add(
-                                egui::DragValue::new(&mut self.mouse_x)
-                                    .clamp_range(0..=9999)
-                                    .speed(1),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut self.mouse_y)
-                                    .clamp_range(0..=9999)
-                                    .speed(1),
-                            );
-                            
-                            if ui.button("...").on_hover_text("2秒後に現在位置の座標を取得します").clicked() {
-                                self.coordinate_capture_timer = Some((
-                                    std::time::Instant::now(),
-                                    CaptureTarget::MouseBtnCoords,
-                                ));
-                            }
-                        });
-                        ui.add_space(2.0);
-                        
-                        ui.horizontal(|ui| {
-                            ui.label("ウェイト");
-                            ui.add(
-                                egui::DragValue::new(&mut self.mouse_btn_wait_ms)
-                                    .clamp_range(0..=60000)
-                                    .speed(10),
-                            );
-                            ui.label("ms");
-                            
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("挿入").clicked() {
-                                    let btn_str = match self.mouse_btn {
-                                        0 => "left",
-                                        1 => "right",
-                                        2 => "middle",
-                                        _ => "left",
-                                    };
-                                    let mut to_insert = format!("MOVE {} {}\n", self.mouse_x, self.mouse_y);
-                                    match self.mouse_btn_state {
-                                        0 => { // CLICK
-                                            to_insert.push_str(&format!("MOUSEDOWN {}\n", btn_str));
-                                            to_insert.push_str(&format!("WAIT {}\n", self.mouse_btn_wait_ms));
-                                            to_insert.push_str(&format!("MOUSEUP {}\n", btn_str));
-                                            to_insert.push_str(&format!("WAIT {}", self.mouse_btn_wait_ms));
-                                        }
-                                        1 => { // DOWN
-                                            to_insert.push_str(&format!("MOUSEDOWN {}\n", btn_str));
-                                            to_insert.push_str(&format!("WAIT {}", self.mouse_btn_wait_ms));
-                                        }
-                                        2 => { // UP
-                                            to_insert.push_str(&format!("MOUSEUP {}\n", btn_str));
-                                            to_insert.push_str(&format!("WAIT {}", self.mouse_btn_wait_ms));
-                                        }
-                                        _ => {}
+                            });
+
+                            ui.add_space(4.0);
+
+                            // 2. マウスボタン (MUS)
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new("マウスボタン (MUS)").strong());
+                                ui.add_space(2.0);
+                                
+                                ui.horizontal(|ui| {
+                                    ui.label("ボタン");
+                                    egui::ComboBox::from_id_source("mouse_btn_select")
+                                        .selected_text(match self.mouse_btn {
+                                            0 => "LEFT",
+                                            1 => "RIGHT",
+                                            2 => "MIDDLE",
+                                            _ => "LEFT",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.mouse_btn, 0, "LEFT");
+                                            ui.selectable_value(&mut self.mouse_btn, 1, "RIGHT");
+                                            ui.selectable_value(&mut self.mouse_btn, 2, "MIDDLE");
+                                        });
+                                        
+                                    ui.label("状態");
+                                    egui::ComboBox::from_id_source("mouse_btn_state_select")
+                                        .selected_text(match self.mouse_btn_state {
+                                            0 => "CLICK",
+                                            1 => "DOWN",
+                                            2 => "UP",
+                                            _ => "CLICK",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.mouse_btn_state, 0, "CLICK");
+                                            ui.selectable_value(&mut self.mouse_btn_state, 1, "DOWN");
+                                            ui.selectable_value(&mut self.mouse_btn_state, 2, "UP");
+                                        });
+                                });
+                                ui.add_space(2.0);
+                                
+                                ui.horizontal(|ui| {
+                                    ui.label("座標");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.mouse_x)
+                                            .clamp_range(0..=9999)
+                                            .speed(1),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.mouse_y)
+                                            .clamp_range(0..=9999)
+                                            .speed(1),
+                                    );
+                                    
+                                    if ui.button("...").on_hover_text("2秒後に現在位置の座標を取得します").clicked() {
+                                        self.coordinate_capture_timer = Some((
+                                            std::time::Instant::now(),
+                                            CaptureTarget::MouseBtnCoords,
+                                        ));
                                     }
-                                    self.insert_editor_text(&to_insert);
-                                }
+                                });
+                                ui.add_space(2.0);
+                                
+                                ui.horizontal(|ui| {
+                                    ui.label("ウェイト");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.mouse_btn_wait_ms)
+                                            .clamp_range(0..=60000)
+                                            .speed(10),
+                                    );
+                                    ui.label("ms");
+                                    
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("挿入").clicked() {
+                                            let btn_str = match self.mouse_btn {
+                                                0 => "left",
+                                                1 => "right",
+                                                2 => "middle",
+                                                _ => "left",
+                                            };
+                                            let mut to_insert = format!("MOVE {} {}\n", self.mouse_x, self.mouse_y);
+                                            match self.mouse_btn_state {
+                                                0 => { // CLICK
+                                                    to_insert.push_str(&format!("MOUSEDOWN {}\n", btn_str));
+                                                    to_insert.push_str(&format!("WAIT {}\n", self.mouse_btn_wait_ms));
+                                                    to_insert.push_str(&format!("MOUSEUP {}\n", btn_str));
+                                                    to_insert.push_str(&format!("WAIT {}", self.mouse_btn_wait_ms));
+                                                }
+                                                1 => { // DOWN
+                                                    to_insert.push_str(&format!("MOUSEDOWN {}\n", btn_str));
+                                                    to_insert.push_str(&format!("WAIT {}", self.mouse_btn_wait_ms));
+                                                }
+                                                2 => { // UP
+                                                    to_insert.push_str(&format!("MOUSEUP {}\n", btn_str));
+                                                    to_insert.push_str(&format!("WAIT {}", self.mouse_btn_wait_ms));
+                                                }
+                                                _ => {}
+                                            }
+                                            self.insert_editor_text(&to_insert);
+                                        }
+                                    });
+                                });
+                            });
+
+                            ui.add_space(4.0);
+
+                            // 3. マウス移動 (MMV)
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new("マウス移動 (MMV)").strong());
+                                ui.add_space(2.0);
+                                
+                                ui.horizontal(|ui| {
+                                    ui.label("座標");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.move_x)
+                                            .clamp_range(0..=9999)
+                                            .speed(1),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.move_y)
+                                            .clamp_range(0..=9999)
+                                            .speed(1),
+                                    );
+                                    
+                                    if ui.button("...").on_hover_text("2秒後に現在位置の座標を取得します").clicked() {
+                                        self.coordinate_capture_timer = Some((
+                                            std::time::Instant::now(),
+                                            CaptureTarget::MouseMoveCoords,
+                                        ));
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                
+                                ui.horizontal(|ui| {
+                                    ui.label("ウェイト");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.mouse_move_wait_ms)
+                                            .clamp_range(0..=60000)
+                                            .speed(10),
+                                    );
+                                    ui.label("ms");
+                                    
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("挿入").clicked() {
+                                            let to_insert = format!("MOVE {} {}\nWAIT {}", self.move_x, self.move_y, self.mouse_move_wait_ms);
+                                            self.insert_editor_text(&to_insert);
+                                        }
+                                    });
+                                });
+                            });
+
+                            ui.add_space(4.0);
+
+                            // 4. 待機 (WAIT)
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new("待機 (WAIT)").strong());
+                                ui.add_space(2.0);
+                                
+                                ui.horizontal(|ui| {
+                                    ui.label("ウェイト");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.wait_time_ms)
+                                            .clamp_range(0..=60000)
+                                            .speed(10),
+                                    );
+                                    ui.label("ms");
+                                    
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("挿入").clicked() {
+                                            let to_insert = format!("WAIT {}", self.wait_time_ms);
+                                            self.insert_editor_text(&to_insert);
+                                        }
+                                    });
+                                });
                             });
                         });
                     });
-
-                    ui.add_space(4.0);
-
-                    // 3. マウス移動 (MMV)
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(egui::RichText::new("マウス移動 (MMV)").strong());
-                        ui.add_space(2.0);
-                        
-                        ui.horizontal(|ui| {
-                            ui.label("座標");
-                            ui.add(
-                                egui::DragValue::new(&mut self.move_x)
-                                    .clamp_range(0..=9999)
-                                    .speed(1),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut self.move_y)
-                                    .clamp_range(0..=9999)
-                                    .speed(1),
-                            );
-                            
-                            if ui.button("...").on_hover_text("2秒後に現在位置の座標を取得します").clicked() {
-                                self.coordinate_capture_timer = Some((
-                                    std::time::Instant::now(),
-                                    CaptureTarget::MouseMoveCoords,
-                                ));
-                            }
-                        });
-                        ui.add_space(2.0);
-                        
-                        ui.horizontal(|ui| {
-                            ui.label("ウェイト");
-                            ui.add(
-                                egui::DragValue::new(&mut self.mouse_move_wait_ms)
-                                    .clamp_range(0..=60000)
-                                    .speed(10),
-                            );
-                            ui.label("ms");
-                            
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("挿入").clicked() {
-                                    let to_insert = format!("MOVE {} {}\nWAIT {}", self.move_x, self.move_y, self.mouse_move_wait_ms);
-                                    self.insert_editor_text(&to_insert);
-                                }
-                            });
-                        });
-                    });
-
-                    ui.add_space(4.0);
-
-                    // 4. 待機 (WAIT)
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(egui::RichText::new("待機 (WAIT)").strong());
-                        ui.add_space(2.0);
-                        
-                        ui.horizontal(|ui| {
-                            ui.label("ウェイト");
-                            ui.add(
-                                egui::DragValue::new(&mut self.wait_time_ms)
-                                    .clamp_range(0..=60000)
-                                    .speed(10),
-                            );
-                            ui.label("ms");
-                            
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("挿入").clicked() {
-                                    let to_insert = format!("WAIT {}", self.wait_time_ms);
-                                    self.insert_editor_text(&to_insert);
-                                }
-                            });
-                        });
-                    });
-                });
             });
+
+        // Central Panel (fills the remaining space on the left)
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let available_size = ui.available_size();
+            ui.add_sized(
+                available_size,
+                egui::TextEdit::multiline(&mut self.editor_text)
+                    .font(egui::FontId::monospace(14.0))
+                    .lock_focus(true)
+                    .desired_width(available_size.x),
+            );
         });
 
         ctx.request_repaint();
@@ -831,13 +829,13 @@ impl eframe::App for MacroApp {
 fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([880.0, 580.0])
+            .with_inner_size([815.0, 562.0])
             .with_title("かんたんキーマクロ Ver.1.0.2.0"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "マクロ録画・再生アプリ",
+        "かんたんキーマクロ_v3",
         options,
         Box::new(|cc| {
             MacroApp::install_fonts(&cc.egui_ctx);
