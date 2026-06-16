@@ -646,10 +646,6 @@ impl eframe::App for MacroApp {
                     status_lbl.push_str(&format!(" | アクション数: {} | 推定時間: {}ms", macro_data.actions.len(), macro_data.duration_ms));
                 }
                 ui.label(status_lbl);
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("ショートカット: Alt+C=録画, Alt+X=再生, Alt+Z=停止");
-                });
             });
             ui.add_space(2.0);
         });
@@ -920,13 +916,18 @@ impl eframe::App for MacroApp {
         // Central Panel (fills the remaining space on the left)
         egui::CentralPanel::default().show(ctx, |ui| {
             let available_size = ui.available_size();
-            ui.add_sized(
-                available_size,
-                egui::TextEdit::multiline(&mut self.editor_text)
-                    .font(egui::FontId::monospace(14.0))
-                    .lock_focus(true)
-                    .desired_width(available_size.x),
-            );
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(available_size.y)
+                .show(ui, |ui| {
+                    ui.add_sized(
+                        available_size,
+                        egui::TextEdit::multiline(&mut self.editor_text)
+                            .font(egui::FontId::monospace(14.0))
+                            .lock_focus(true)
+                            .desired_width(available_size.x),
+                    );
+                });
         });
 
         ctx.request_repaint();
